@@ -83,39 +83,103 @@ internal static class MachinePurchasePatches
         _heldCurrency = currencyType;
         _pendingItem = item;
 
-        QuantityPicker.Instance.Open(
-            title: item.GetPopupName(),
-            item: item,
-            unitCost: unit,
-            currency: currencyType,
-            maxQuantity: max,
-            onConfirm: qty =>
-            {
-                _waitingForConfirm = false;
-                var action = _heldTakeAction;
-                _heldTakeAction = null;
-                if (action == null)
+        try
+        {
+            QuantityPicker.Instance.Open(
+                title: item.GetPopupName(),
+                item: item,
+                unitCost: unit,
+                currency: currencyType,
+                maxQuantity: max,
+                onConfirm: qty =>
                 {
-                    return;
-                }
+                    _waitingForConfirm = false;
+                    var action = _heldTakeAction;
+                    _heldTakeAction = null;
+                    PurchaseBatcher.ClearPendingQuantity();
+                    if (action == null)
+                    {
+                        return;
+                    }
 
-                CurrencyManager.TakeCurrency(_heldUnitCost * qty, _heldCurrency);
-                _pendingCollectQty = qty;
-                _skipNextCollect = false;
-                action.Finish();
-            },
-            onCancel: () =>
-            {
-                _waitingForConfirm = false;
-                PurchaseBatcher.ClearPendingQuantity();
-                _skipNextCollect = true;
-                _pendingCollectQty = 0;
-                var action = _heldTakeAction;
-                _heldTakeAction = null;
-                action?.Finish();
-            });
+                    CurrencyManager.TakeCurrency(_heldUnitCost * qty, _heldCurrency);
+                    _pendingCollectQty = qty;
+                    _skipNextCollect = false;
+                    action.Finish();
+                },
+                onCancel: () =>
+                {
+                    _waitingForConfirm = false;
+                    PurchaseBatcher.ClearPendingQuantity();
+                    _skipNextCollect = true;
+                    _pendingCollectQty = 0;
+                    var action = _heldTakeAction;
+                    _heldTakeAction = null;
+                    // Do not Finish() the buy chain; that advanced past TakeCurrency, skipped Collect, and left the stringer FSM holding hero control (issue #8).
+                    AbortMachineTakeCurrency(action);
+                });
+        }
+        catch (System.Exception ex)
+        {
+            MerchantStackerPlugin.Log.LogWarning($"Machine qty open failed: {ex.Message}");
+            _waitingForConfirm = false;
+            _heldTakeAction = null;
+            _pendingItem = null;
+            return true;
+        }
+
+        if (QuantityPicker.Instance == null || !QuantityPicker.Instance.IsOpen)
+        {
+            _waitingForConfirm = false;
+            _heldTakeAction = null;
+            return true;
+        }
 
         return false;
+    }
+
+    /// <summary>
+    /// Unwind the rosary-stringer (or similar) interactable after qty decline.
+    /// CANCEL restores hero control / machine visuals; Finish alone continued the purchase FSM.
+    /// </summary>
+    private static void AbortMachineTakeCurrency(TakeCurrency? action)
+    {
+        if (action == null)
+        {
+            return;
+        }
+
+        try
+        {
+            GameObject? owner = action.Owner;
+            if (owner != null)
+            {
+                FSMUtility.SendEventToGameObject(owner, "CANCEL");
+            }
+        }
+        catch (System.Exception ex)
+        {
+            MerchantStackerPlugin.Log.LogDebug($"Machine CANCEL event: {ex.Message}");
+        }
+
+        try
+        {
+            // If CANCEL did not exit this action, do not leave PlayMaker blocked in OnEnter.
+            action.Finish();
+        }
+        catch (System.Exception ex)
+        {
+            MerchantStackerPlugin.Log.LogDebug($"Machine TakeCurrency Finish after CANCEL: {ex.Message}");
+        }
+
+        try
+        {
+            GameCameras.instance?.HUDIn();
+        }
+        catch
+        {
+            // ignored
+        }
     }
 
     [HarmonyPrefix]

@@ -110,6 +110,34 @@ internal static class ShopConfirmShowPatches
         }
     }
 
+    /// <summary>Block CallMethodProper SetActive(true) on Yes/No while qty is taking over (same as ActivateGameObject).</summary>
+    [HarmonyPrefix]
+    [HarmonyPatch(typeof(CallMethodProper), nameof(CallMethodProper.OnEnter))]
+    private static bool CallMethodProperPrefix(CallMethodProper __instance)
+    {
+        if (!LockConfirmChrome || BuildingQtyHud
+            || __instance.methodName == null
+            || !string.Equals(__instance.methodName.Value, "SetActive", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        try
+        {
+            GameObject? go = __instance.Fsm?.GetOwnerDefaultTarget(__instance.gameObject);
+            if (go != null && IsConfirmChromeName(go.name))
+            {
+                return false;
+            }
+        }
+        catch
+        {
+            // fall through
+        }
+
+        return true;
+    }
+
     [HarmonyPostfix]
     [HarmonyPatch(typeof(CallMethodProper), nameof(CallMethodProper.OnEnter))]
     private static void CallMethodProperPostfix(CallMethodProper __instance)
@@ -212,13 +240,52 @@ internal static class ShopConfirmListPatches
         ClearPendingQtyOpen();
     }
 
-    /// <summary>Call after our ResetShopWindow so FSM echo UI CONFIRMs do not start a dead wait.</summary>
-    internal static void BeginUiConfirmGrace(float seconds = 0.4f)
+    /// <summary>
+    /// Call after our ResetShopWindow so FSM echo UI CONFIRMs do not start a dead wait.
+    /// Default 0.75s: long enough for rebuild echoes, short enough that a real re-confirm works.
+    /// </summary>
+    internal static void BeginUiConfirmGrace(float seconds = 0.75f)
     {
         _ignoreUiConfirmUntil = Time.unscaledTime + Math.Max(0.05f, seconds);
         StopConfirmWaitCoroutine();
         _pendingQtyOpen = false;
         _armedBulkStats = null;
+        _blankConfirmFrames = 0;
+    }
+
+    /// <summary>
+    /// True when Yes/No (or Confirm UI List) is actually showing; not Frey's resting Item Confirm Group which can stay activeInHierarchy on the item list.
+    /// </summary>
+    private static bool HasLiveConfirmChrome()
+    {
+        foreach (Transform group in FindActiveConfirmGroups())
+        {
+            if (group == null)
+            {
+                continue;
+            }
+
+            foreach (Transform t in group.GetComponentsInChildren<Transform>(true))
+            {
+                if (t == null || !t.gameObject.activeInHierarchy)
+                {
+                    continue;
+                }
+
+                string n = t.name;
+                if (n == "Yes" || n == "No")
+                {
+                    return true;
+                }
+
+                if (n == "UI List" && t.parent != null && t.parent.name == "Confirm")
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /// <summary>Re-enable Yes/No/UI List under confirm groups by name (incl. inactive parents).</summary>
@@ -294,6 +361,34 @@ internal static class ShopConfirmListPatches
         StopConfirmWaitCoroutine();
         _pendingQtyOpen = false;
         _armedBulkStats = null;
+    }
+
+    /// <summary>
+    /// Full qty/confirm flag reset for every open and every back-out.
+    /// Incomplete cancel left HiddenChrome / LockConfirmChrome / pending-wait armed and softlocked the next stackable re-entry or a non-stackable confirm (issue #8 class).
+    /// </summary>
+    /// <param name="clearChromeLock">
+    /// False while opening qty after we already locked Yes/No (BeginSession must not unlock mid-open or vanilla flashes for a frame).
+    /// </param>
+    internal static void ResetQtySessionFlags(bool restoreChrome = true, bool clearChromeLock = true)
+    {
+        _blankConfirmFrames = 0;
+        ClearPendingQtyOpen();
+        if (clearChromeLock)
+        {
+            ShopConfirmShowPatches.LockConfirmChrome = false;
+        }
+
+        ShopConfirmShowPatches.BuildingQtyHud = false;
+        if (restoreChrome)
+        {
+            RestoreConfirmChrome();
+            ForceEnableConfirmYesNo();
+        }
+        else
+        {
+            HiddenChrome.Clear();
+        }
     }
 
     internal static bool CanInterceptConfirmInputPublic() => CanInterceptConfirmInput();
@@ -641,10 +736,11 @@ internal static class ShopConfirmListPatches
         // wait, qty only opened on UI SELECTION MADE after the player pressed vanilla Yes.
         if (eventName == "UI CONFIRM")
         {
-            // ResetShopWindow often echoes UI CONFIRM; a wait started then never sees chrome
-            // and blocks the real arm (_pendingQtyOpen). Grace clears that race.
-            if (Time.unscaledTime < _ignoreUiConfirmUntil)
+            // ResetShopWindow echoes UI CONFIRM on the item list. Frey often keeps Item Confirm Group activeInHierarchy there; require live Yes/No before treating as real confirm.
+            if (Time.unscaledTime < _ignoreUiConfirmUntil && !HasLiveConfirmChrome())
             {
+                MerchantStackerPlugin.Log.LogInfo(
+                    "Fsm 'UI CONFIRM' swallowed (post-cancel/reset grace, no live Yes/No)");
                 return true;
             }
 
@@ -655,7 +751,23 @@ internal static class ShopConfirmListPatches
                 _armedBulkStats = current;
                 MerchantStackerPlugin.Log.LogInfo(
                     $"Fsm 'UI CONFIRM' → armed qty for {current.Item.DisplayName}");
-                ScheduleOpenWhenConfirmShows(current);
+                // Yes/No already showing; lock + PreHide then open (avoid vanilla flash).
+                if (HasLiveConfirmChrome())
+                {
+                    ShopConfirmShowPatches.LockConfirmChrome = true;
+                    foreach (Transform g in FindActiveConfirmGroups())
+                    {
+                        PreHideConfirmChrome(g);
+                        break;
+                    }
+
+                    OpenQtyForStats(current, reason: "UI CONFIRM.immediate");
+                }
+                else
+                {
+                    // Normal path: wait until confirm group is up, then PreHide once and open qty.
+                    ScheduleOpenWhenConfirmShows(current);
+                }
             }
             else
             {
@@ -867,6 +979,7 @@ internal static class ShopConfirmListPatches
             || reason.StartsWith("CallMethod", StringComparison.Ordinal)
             || reason == "TO CONFIRM"
             || reason == "UI SELECTION MADE"
+            || reason == "UI CONFIRM.immediate"
             || reason == "YesSubmit"
             || reason == "immediate"
             || reason == "ConfirmWait"
@@ -929,17 +1042,24 @@ internal static class ShopConfirmListPatches
             return;
         }
 
-        // Always restart — a phantom arm from ResetShopWindow must not block the real one.
+        // Always restart; a phantom arm from ResetShopWindow must not block the real one.
+        // Do not Lock/PreHide until the confirm group is actually up (arm-time PreHide fights the FSM every frame and flickers Yes/No madly under an inactive parent).
         StopConfirmWaitCoroutine();
         _pendingQtyOpen = true;
         _confirmWaitCo = QuantityPicker.Instance.StartCoroutine(
             OpenQtyAfterConfirmShows(stock, stats, "UI CONFIRM.wait"));
+        MerchantStackerPlugin.Log.LogInfo(
+            $"Confirm qty wait armed for {stats.Item.DisplayName}");
     }
 
     private static IEnumerator OpenQtyAfterConfirmShows(ShopMenuStock stock, ShopItemStats stats, string reason)
     {
-        // 90 frames: ResetShopWindow → re-confirm can take longer than a fresh open.
-        for (int i = 0; i < 90; i++)
+        // 90 frames max once chrome appears. Echo arms (no chrome) abort much sooner.
+        const int maxFrames = 90;
+        const int abortWithoutChromeFrames = 40;
+        int framesWithoutChrome = 0;
+
+        for (int i = 0; i < maxFrames; i++)
         {
             yield return null;
             if (QuantityPicker.Instance == null || QuantityPicker.Instance.IsOpen)
@@ -951,6 +1071,7 @@ internal static class ShopConfirmListPatches
 
             if (stats == null)
             {
+                ShopConfirmShowPatches.LockConfirmChrome = false;
                 _pendingQtyOpen = false;
                 _confirmWaitCo = null;
                 yield break;
@@ -982,8 +1103,25 @@ internal static class ShopConfirmListPatches
             // Only once confirm chrome is up (after Can Buy). Never open on a bare frame wait.
             if (confirmGroup == null)
             {
+                framesWithoutChrome++;
+                if (framesWithoutChrome >= abortWithoutChromeFrames)
+                {
+                    // ResetShopWindow echo armed us with no confirm UI; bail cleanly.
+                    // Do not ForceEnable Yes/No on the item list (that softlocked input).
+                    ShopConfirmShowPatches.LockConfirmChrome = false;
+                    _pendingQtyOpen = false;
+                    _confirmWaitCo = null;
+                    _armedBulkStats = null;
+                    HiddenChrome.Clear();
+                    MerchantStackerPlugin.Log.LogWarning(
+                        $"Confirm qty wait aborted (no chrome after {framesWithoutChrome}f via '{reason}') — likely reset echo");
+                    yield break;
+                }
+
                 continue;
             }
+
+            framesWithoutChrome = 0;
 
             liveStock ??= confirmGroup.GetComponentInParent<ShopMenuStock>(true) ?? stock;
             if (liveStock == null)
@@ -991,11 +1129,27 @@ internal static class ShopConfirmListPatches
                 continue;
             }
 
-            // Kill Yes/No this frame before they can take input / flash.
+            // Prefer the live selected row; echo arms often carry a stale stats ref.
+            ShopItemStats? liveStats = ResolveCurrentShopStats(confirmGroup.gameObject)
+                ?? stats;
+            if (liveStats?.Item == null || !Eligibility.ShouldOfferBulkQty(liveStats.Item))
+            {
+                ShopConfirmShowPatches.LockConfirmChrome = false;
+                RestoreConfirmChrome();
+                ForceEnableConfirmYesNo();
+                _pendingQtyOpen = false;
+                _confirmWaitCo = null;
+                MerchantStackerPlugin.Log.LogInfo(
+                    $"{reason}: confirm up but row not bulk — left vanilla Yes/No");
+                yield break;
+            }
+
+            // Confirm group is live; lock+PreHide once, then open qty (no per-frame PreHide fight).
+            ShopConfirmShowPatches.LockConfirmChrome = true;
             PreHideConfirmChrome(confirmGroup);
             MerchantStackerPlugin.Log.LogInfo(
-                $"{reason} → open qty: {stats.Item.DisplayName}");
-            OpenQtyReplacingConfirm(liveStock, stats);
+                $"{reason} → open qty: {liveStats.Item.DisplayName}");
+            OpenQtyReplacingConfirm(liveStock, liveStats);
             _pendingQtyOpen = false;
             _confirmWaitCo = null;
             if (QuantityPicker.Instance != null && QuantityPicker.Instance.IsOpen)
@@ -1004,7 +1158,8 @@ internal static class ShopConfirmListPatches
                 yield break;
             }
 
-            // Open failed after PreHide — put Yes/No back immediately, don't keep looping hidden.
+            // Open failed after PreHide; put Yes/No back immediately, don't keep looping hidden.
+            ShopConfirmShowPatches.LockConfirmChrome = false;
             RestoreConfirmChrome();
             ForceEnableConfirmYesNo();
             MerchantStackerPlugin.Log.LogWarning(
@@ -1014,14 +1169,28 @@ internal static class ShopConfirmListPatches
 
         _pendingQtyOpen = false;
         _confirmWaitCo = null;
-        // Never strand hidden Yes/No — put vanilla confirm back so the player can still buy.
+        _armedBulkStats = null;
+        ShopConfirmShowPatches.LockConfirmChrome = false;
+        // Timed out after chrome should have appeared; hard-reset shop so the player is not stuck.
         RestoreConfirmChrome();
         ForceEnableConfirmYesNo();
+        try
+        {
+            InventoryPaneInput.IsInputBlocked = false;
+        }
+        catch
+        {
+            // ignored
+        }
+
+        EventRegister.SendEvent(EventRegisterEvents.ResetShopWindow);
+        GameCameras.instance?.HUDIn();
+        BeginUiConfirmGrace(1f);
         MerchantStackerPlugin.Log.LogWarning(
-            $"Confirm qty: failed to open (via '{reason}') — restored vanilla confirm");
+            $"Confirm qty: failed to open (via '{reason}'); reset shop window to recover");
     }
 
-    /// <summary>UI CONFIRM before cache/FSM vars are warm — open when confirm chrome appears.</summary>
+    /// <summary>UI CONFIRM before cache/FSM vars are warm; open when confirm chrome appears.</summary>
     private static IEnumerator WaitForConfirmThenOpen(GameObject? eventSource)
     {
         for (int i = 0; i < 45; i++)
@@ -1079,6 +1248,7 @@ internal static class ShopConfirmListPatches
 
         QuantityPicker.Instance.ArmShopPurchaseSession(
             onPurchaseComplete: null,
+            // Finish already sends one UI CANCEL; only reset the window here.
             onCancelPurchase: () =>
             {
                 PurchaseBatcher.EndShopPurchaseBlock();
@@ -1157,7 +1327,7 @@ internal static class ShopConfirmListPatches
 
         foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
         {
-            if (t == null || !t.gameObject.activeSelf)
+            if (t == null)
             {
                 continue;
             }
@@ -1174,8 +1344,12 @@ internal static class ShopConfirmListPatches
                     continue;
                 }
 
+                // Track even if already inactive; LockConfirmChrome blocks re-activation.
                 HiddenChrome.Add(t.gameObject);
-                t.gameObject.SetActive(false);
+                if (t.gameObject.activeSelf)
+                {
+                    t.gameObject.SetActive(false);
+                }
             }
         }
     }

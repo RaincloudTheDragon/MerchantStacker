@@ -94,6 +94,14 @@ public class MerchantStackerPlugin : BaseUnityPlugin
         PurchaseBatcher.ClearPendingQuantity();
         PurchaseBatcher.ExpectingFsmPurchase = false;
         PurchaseBatcher.ClearShopPurchaseSuppression();
+        try
+        {
+            Patches.ShopConfirmListPatches.ResetQtySessionFlags(restoreChrome: false);
+        }
+        catch
+        {
+            // Game may already be tearing down.
+        }
 
         try
         {

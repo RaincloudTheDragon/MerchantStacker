@@ -413,9 +413,6 @@ internal sealed class QuantityPicker : MonoBehaviour
         }
 
         MerchantStackerPlugin.Log.LogInfo("In-shop qty aborted (shop closed/disabled)");
-        PurchaseBatcher.ClearPendingQuantity();
-        PurchaseBatcher.ExpectingFsmPurchase = false;
-        PurchaseBatcher.ClearShopPurchaseSuppression();
         var cancel = _shopCancel;
         _purchaseDone = null;
         _shopCancel = null;
@@ -426,7 +423,9 @@ internal sealed class QuantityPicker : MonoBehaviour
         _shopStats = null;
         DestroyInShopHud(restoreTexts: true);
         ResetHoldState();
-        InventoryPaneInput.IsInputBlocked = false;
+        // Full shared reset — same as cancel — so a later non-stackable confirm is not softlocked.
+        ResetSharedUiState(restoreChrome: true);
+        Patches.ShopConfirmListPatches.BeginUiConfirmGrace();
 
         // Clear FSM wait + reset confirm UI so we don't leave a blank pane + stuck cost.
         if (resetShopWindow)
@@ -532,6 +531,8 @@ internal sealed class QuantityPicker : MonoBehaviour
         int maxQuantity,
         bool hijacked)
     {
+        // Drop leftover pending flags from a prior back-out. Keep LockConfirmChrome; wait/arm already blocked Yes/No; clearing it here flashed vanilla for a couple frames.
+        ResetSharedUiState(restoreChrome: false, clearChromeLock: false);
         _title = string.IsNullOrEmpty(title) ? "Buy" : title;
         _item = item;
         _unitCost = Math.Max(1, unitCost);
@@ -545,9 +546,27 @@ internal sealed class QuantityPicker : MonoBehaviour
         _shopStats = null;
         // Keep ArmShopPurchaseSession callbacks — OpenInShop is called after Arm.
         _active = true;
-        // PendingQuantity is set only on Finish(confirmed) — not here (blocked next open).
+        // PendingQuantity is set only on Finish(confirmed); never while browsing.
+        PurchaseBatcher.ClearPendingQuantity();
         ResetHoldState();
         InventoryPaneInput.IsInputBlocked = true;
+    }
+
+    /// <summary>Clear shared qty/confirm flags so a prior cancel cannot poison the next open.</summary>
+    private static void ResetSharedUiState(bool restoreChrome, bool clearChromeLock = true)
+    {
+        PurchaseBatcher.ClearPendingQuantity();
+        PurchaseBatcher.ExpectingFsmPurchase = false;
+        PurchaseBatcher.EndShopPurchaseBlock();
+        Patches.ShopConfirmListPatches.ResetQtySessionFlags(restoreChrome, clearChromeLock);
+        try
+        {
+            InventoryPaneInput.IsInputBlocked = false;
+        }
+        catch
+        {
+            // ignored
+        }
     }
 
     private void BindShopCostText(ShopItemStats stats)
@@ -1514,47 +1533,48 @@ internal sealed class QuantityPicker : MonoBehaviour
         return null;
     }
 
-    /// <summary>
-    /// On cancel: restore Yes/No activeSelf, then hide the whole confirm group.
-    /// Leaving Yes/No inactive under the group caused a blank softlock on re-enter.
-    /// </summary>
-    private static void ForceHideConfirmChromeOnly(ShopItemStats? stats)
+    /// <summary>Resolve the live shop menu root for chrome / FSM events (never dormant Shakra).</summary>
+    private static Transform? ResolveLiveShopRoot(ShopItemStats? stats)
     {
-        Transform? root = null;
         try
         {
             if (stats != null)
             {
-                root = stats.transform.root;
+                return stats.transform.root;
             }
         }
         catch
         {
-            root = null;
+            // ignored
         }
 
-        // Never grab a dormant in-scene shop (e.g. Shakra) just to scrub confirm chrome.
-        if (root == null)
+        foreach (ShopMenuStock stock in UnityEngine.Object.FindObjectsByType<ShopMenuStock>(
+                     FindObjectsInactive.Include, FindObjectsSortMode.None))
         {
-            foreach (ShopMenuStock stock in UnityEngine.Object.FindObjectsByType<ShopMenuStock>(
-                         FindObjectsInactive.Include, FindObjectsSortMode.None))
+            if (!Patches.ShopConfirmListPatches.IsLiveOpenShopStock(stock))
             {
-                if (!Patches.ShopConfirmListPatches.IsLiveOpenShopStock(stock))
-                {
-                    continue;
-                }
-
-                root = stock.transform.root;
-                break;
+                continue;
             }
+
+            return stock.transform.root;
         }
 
+        return null;
+    }
+
+    /// <summary>
+    /// After a purchase: restore Yes/No activeSelf, then hide the whole confirm group for thank-you.
+    /// Do not use this on cancel; hiding the group + ResetShopWindow leaves the FSM in blank confirm.
+    /// </summary>
+    private static void ForceHideConfirmChromeOnly(ShopItemStats? stats)
+    {
+        Transform? root = ResolveLiveShopRoot(stats);
         if (root == null)
         {
             return;
         }
 
-        // Children keep activeSelf across parent toggle — re-enable before hiding group.
+        // Children keep activeSelf across parent toggle; re-enable before hiding group.
         // ForceEnable covers rebuilt hierarchies where HiddenChrome refs are already stale.
         Patches.ShopConfirmListPatches.RestoreConfirmChromePublic();
         Patches.ShopConfirmListPatches.ForceEnableConfirmYesNoPublic();
@@ -1565,8 +1585,7 @@ internal sealed class QuantityPicker : MonoBehaviour
                 continue;
             }
 
-            // Ensure Yes/No/UI List are activeSelf=true while group is still reachable,
-            // then hide the group so the next open does not inherit inactive children.
+            // Ensure Yes/No/UI List are activeSelf=true while group is still reachable, then hide the group so the next open does not inherit inactive children.
             foreach (Transform child in t.GetComponentsInChildren<Transform>(true))
             {
                 if (child == null)
@@ -1589,6 +1608,73 @@ internal sealed class QuantityPicker : MonoBehaviour
             {
                 t.gameObject.SetActive(false);
             }
+        }
+    }
+
+    /// <summary>
+    /// Cancel path: restore Yes/No and wake Item Confirm Group so vanilla UI CANCEL can leave confirm.
+    /// </summary>
+    private static void PrepareConfirmGroupForCancel(ShopItemStats? stats)
+    {
+        Transform? root = ResolveLiveShopRoot(stats);
+        Patches.ShopConfirmListPatches.RestoreConfirmChromePublic();
+        Patches.ShopConfirmListPatches.ForceEnableConfirmYesNoPublic();
+        if (root == null)
+        {
+            return;
+        }
+
+        foreach (Transform t in root.GetComponentsInChildren<Transform>(true))
+        {
+            if (t == null || t.name != "Item Confirm Group")
+            {
+                continue;
+            }
+
+            if (!t.gameObject.activeSelf)
+            {
+                t.gameObject.SetActive(true);
+            }
+
+            foreach (Transform child in t.GetComponentsInChildren<Transform>(true))
+            {
+                if (child == null)
+                {
+                    continue;
+                }
+
+                string n = child.name;
+                bool confirmUiList = n == "UI List" && child.parent != null && child.parent.name == "Confirm";
+                if (confirmUiList || n == "Yes" || n == "No" || n == "Confirm msg" || n == "Costs")
+                {
+                    if (!child.gameObject.activeSelf)
+                    {
+                        child.gameObject.SetActive(true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>Vanilla confirm decline; InventoryPaneInput.PressCancel sends this.</summary>
+    private static void SendShopUiCancel(ShopItemStats? stats)
+    {
+        Transform? root = ResolveLiveShopRoot(stats);
+        if (root == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var pane = root.GetComponentInChildren<InventoryPaneBase>(true);
+            GameObject target = pane != null ? pane.gameObject : root.gameObject;
+            FSMUtility.SendEventToGameObject(target, "UI CANCEL");
+            MerchantStackerPlugin.Log.LogInfo($"Qty cancel → UI CANCEL on '{target.name}'");
+        }
+        catch (Exception ex)
+        {
+            MerchantStackerPlugin.Log.LogWarning($"Qty UI CANCEL: {ex.Message}");
         }
     }
 
@@ -1813,22 +1899,31 @@ internal sealed class QuantityPicker : MonoBehaviour
             subItemIndex: 0,
             onComplete: () =>
             {
-                stock?.SetWasItemPurchased(true);
-                ShowPurchaseFeedback(shopStats);
-                ScrubLeftoverQtyHud();
-                ForceHideConfirmChromeOnly(shopStats);
-                // Clear any SetShopItemPurchased wait, then hard-reset to the item list.
-                purchaseDone?.Invoke();
-                EventRegister.SendEvent(EventRegisterEvents.ResetShopWindow);
-                // BlockShopPurchases was set during Buy — must clear or next confirm softlocks.
-                PurchaseBatcher.EndShopPurchaseBlock();
-                Patches.ShopConfirmListPatches.ClearPendingQtyOpen();
-                GameCameras.instance?.HUDIn();
-                MerchantStackerPlugin.Log.LogInfo("Bulk buy done → popup + ResetShopWindow");
+                // Feedback can throw (or fail JIT) on game-version API drift; teardown must always run.
+                try
+                {
+                    stock?.SetWasItemPurchased(true);
+                    ShowPurchaseFeedback(shopStats);
+                    ScrubLeftoverQtyHud();
+                    ForceHideConfirmChromeOnly(shopStats);
+                    purchaseDone?.Invoke();
+                }
+                finally
+                {
+                    EventRegister.SendEvent(EventRegisterEvents.ResetShopWindow);
+                    // BlockShopPurchases was set during Buy; must clear or next confirm softlocks.
+                    PurchaseBatcher.EndShopPurchaseBlock();
+                    Patches.ShopConfirmListPatches.ClearPendingQtyOpen();
+                    GameCameras.instance?.HUDIn();
+                    MerchantStackerPlugin.Log.LogInfo("Bulk buy done → popup + ResetShopWindow");
+                }
             });
     }
 
-    /// <summary>Spawn the collectable get popup / hero reaction (shop SetPurchased uses showPopup:false).</summary>
+    /// <summary>
+    /// Spawn the collectable get popup / hero reaction (shop SetPurchased uses showPopup:false).
+    /// CollectableUIMsg.Spawn's optional-arg overload changed between Silksong 1.0 (CollectableUIMsg) and 1.1 (UIMsgPopupBaseBase); call via reflection so MissingMethodException cannot abort purchase teardown.
+    /// </summary>
     internal static void ShowPurchaseFeedback(ShopItemStats? stats)
     {
         try
@@ -1838,13 +1933,73 @@ internal sealed class QuantityPicker : MonoBehaviour
                 return;
             }
 
-            CollectableUIMsg.Spawn(item);
+            TrySpawnCollectableUiMsg(item);
             CollectableItemHeroReaction.DoReaction();
         }
         catch (Exception ex)
         {
             MerchantStackerPlugin.Log.LogWarning($"ShowPurchaseFeedback: {ex.Message}");
         }
+    }
+
+    /// <summary>Resolve and invoke CollectableUIMsg.Spawn without a hard IL reference to a version-specific overload.</summary>
+    private static void TrySpawnCollectableUiMsg(CollectableItem item)
+    {
+        MethodInfo? spawn = null;
+        foreach (var m in typeof(CollectableUIMsg).GetMethods(BindingFlags.Public | BindingFlags.Static))
+        {
+            if (m.Name != "Spawn")
+            {
+                continue;
+            }
+
+            var ps = m.GetParameters();
+            if (ps.Length < 1)
+            {
+                continue;
+            }
+
+            // First arg must accept the collectable (ICollectableUIMsgItem / CollectableItem).
+            var p0 = ps[0].ParameterType;
+            if (p0 != typeof(ICollectableUIMsgItem) && !p0.IsAssignableFrom(typeof(CollectableItem)))
+            {
+                continue;
+            }
+
+            // Prefer the short (item[, replacing, force]) form over the Color overload.
+            if (spawn == null || ps.Length < spawn.GetParameters().Length)
+            {
+                spawn = m;
+            }
+        }
+
+        if (spawn == null)
+        {
+            MerchantStackerPlugin.Log.LogWarning("ShowPurchaseFeedback: no compatible CollectableUIMsg.Spawn overload");
+            return;
+        }
+
+        var parameters = spawn.GetParameters();
+        object?[] args = new object?[parameters.Length];
+        args[0] = item;
+        for (int i = 1; i < parameters.Length; i++)
+        {
+            var p = parameters[i];
+            if (p.ParameterType == typeof(Color))
+            {
+                args[i] = Color.white;
+            }
+            else if (p.ParameterType == typeof(bool))
+            {
+                args[i] = false;
+            }
+            else
+            {
+                args[i] = null;
+            }
+        }
+
+        spawn.Invoke(null, args);
     }
 
     private void Finish(bool confirmed)
@@ -1878,25 +2033,50 @@ internal sealed class QuantityPicker : MonoBehaviour
         _shopCancel = null;
         _item = null;
 
-        // Purchase: leave confirm chrome hidden for thank-you. Cancel: restore Yes/No first so
-        // ResetShopWindow does not inherit inactive children (blank softlock on re-confirm).
+        // Purchase: hide confirm for thank-you. Cancel: restore chrome and UI CANCEL (do not hide Item Confirm Group; that left the shop FSM in blank confirm with no input).
         DestroyInShopHud(restoreTexts: true, restoreConfirmChrome: !confirmed);
-        ForceHideConfirmChromeOnly(shopStats);
+        if (confirmed)
+        {
+            ForceHideConfirmChromeOnly(shopStats);
+        }
+        else
+        {
+            PrepareConfirmGroupForCancel(shopStats);
+        }
+
         ClearPickerHudChildren();
         ResetHoldState();
-        InventoryPaneInput.IsInputBlocked = false;
+        // Always release the pad; confirm and cancel both leave qty Update.
+        try
+        {
+            InventoryPaneInput.IsInputBlocked = false;
+        }
+        catch
+        {
+            // ignored
+        }
+
         Patches.ShopConfirmListPatches.ClearPendingQtyOpen();
 
         if (confirmed)
         {
-            PurchaseBatcher.PendingQuantity = qty;
+            // Only hijack/shop-FSM paths consume PendingQuantity; Open() callbacks get qty directly.
+            if (inShop || hijacked)
+            {
+                PurchaseBatcher.PendingQuantity = qty;
+            }
+            else
+            {
+                PurchaseBatcher.ClearPendingQuantity();
+            }
+
             MerchantStackerPlugin.Log.LogInfo($"Qty confirmed: {qty}");
         }
         else
         {
-            PurchaseBatcher.ClearPendingQuantity();
-            PurchaseBatcher.ExpectingFsmPurchase = false;
-            PurchaseBatcher.EndShopPurchaseBlock();
+            // Every back-out: wipe shared flags so the next open/confirm cannot softlock.
+            ResetSharedUiState(restoreChrome: true);
+            ShopSelectionCache.Clear();
         }
 
         if (inShop)
@@ -1909,15 +2089,29 @@ internal sealed class QuantityPicker : MonoBehaviour
             {
                 ScrubLeftoverQtyHud();
                 ClearPickerHudChildren();
-                ForceHideConfirmChromeOnly(shopStats);
+                PrepareConfirmGroupForCancel(shopStats);
                 ShopSelectionCache.Clear();
-                // Swallow FSM UI CONFIRM echoes from ResetShopWindow so they cannot arm a
-                // dead wait that blocks the next real confirm.
+                // Swallow ResetShopWindow echo UI CONFIRMs (item-list only; short grace).
                 Patches.ShopConfirmListPatches.BeginUiConfirmGrace();
+                // One UI CANCEL (leave confirm FSM), then ResetShopWindow; do not hide confirm chrome after rebuild (that blank-confirm softlocked the shop).
+                SendShopUiCancel(shopStats);
                 shopCancel?.Invoke();
                 ScrubLeftoverQtyHud();
                 ClearPickerHudChildren();
-                MerchantStackerPlugin.Log.LogInfo("Qty cancelled → ResetShopWindow");
+                // Explicit unlock; cancel must never leave the pad or chrome lock stuck.
+                Patches.ShopConfirmShowPatches.LockConfirmChrome = false;
+                Patches.ShopConfirmListPatches.ClearPendingQtyOpen();
+                PurchaseBatcher.EndShopPurchaseBlock();
+                try
+                {
+                    InventoryPaneInput.IsInputBlocked = false;
+                }
+                catch
+                {
+                    // ignored
+                }
+
+                MerchantStackerPlugin.Log.LogInfo("Qty cancelled → UI CANCEL + ResetShopWindow");
             }
 
             return;
@@ -1945,33 +2139,52 @@ internal sealed class QuantityPicker : MonoBehaviour
             return;
         }
 
-        ClearBoxHandlersAndClose();
-        if (confirmed)
-        {
-            onConfirm?.Invoke(qty);
-        }
-        else
-        {
-            onCancel?.Invoke();
-        }
+        // Open() machines/simple shops: close like Hijack so PaneClosedAnimEnd returns HUD then runs the callback. Nulling handlers + ForceClose + immediate onCancel raced the pane close and left interactable FSMs (rosary stringer) holding hero control.
+        CloseOpenDialogThen(confirmed, qty, onConfirm, onCancel);
     }
 
-    private static void ClearBoxHandlersAndClose()
+    /// <summary>
+    /// DialogueYesNoBox opened by Open(): set selectedState + handlers, DoEnd, let PaneClosedAnimEnd fire HUD-IN then invoke confirm/cancel (same ordering as vanilla Yes/No).
+    /// </summary>
+    private static void CloseOpenDialogThen(
+        bool confirmed,
+        int qty,
+        Action<int>? onConfirm,
+        Action? onCancel)
     {
-        var box = InstanceField.GetValue(null) as DialogueYesNoBox;
-        if (box != null)
+        var box = InstanceField.GetValue(null) as YesNoBox;
+        if (box == null)
         {
-            CurrentYesField.SetValue(box, null);
-            CurrentNoField.SetValue(box, null);
+            if (confirmed)
+            {
+                onConfirm?.Invoke(qty);
+            }
+            else
+            {
+                onCancel?.Invoke();
+            }
+
+            return;
         }
 
+        CurrentYesField.SetValue(box, (Action)(() => onConfirm?.Invoke(qty)));
+        CurrentNoField.SetValue(box, (Action)(() => onCancel?.Invoke()));
+        SelectedStateField.SetValue(box, confirmed);
         try
         {
-            DialogueYesNoBox.ForceClose();
+            DoEndMethod.Invoke(box, null);
         }
-        catch
+        catch (Exception ex)
         {
-            // ignored
+            MerchantStackerPlugin.Log.LogWarning($"Qty dialog DoEnd: {ex.Message}");
+            if (confirmed)
+            {
+                onConfirm?.Invoke(qty);
+            }
+            else
+            {
+                onCancel?.Invoke();
+            }
         }
     }
 
@@ -2137,7 +2350,7 @@ internal sealed class QuantityPicker : MonoBehaviour
         }
 
         _quantity = next;
-        PurchaseBatcher.PendingQuantity = _quantity;
+        // Do not write PendingQuantity while browsing; cancel left it set and the next TakeCurrency / confirm consumed a stale qty (softlock / skipped UI).
         RefreshDisplay();
         MerchantStackerPlugin.Log.LogInfo($"Qty -> {_quantity}");
     }
